@@ -1,12 +1,21 @@
 pub(crate) fn parse_tls_sni(buf: &[u8]) -> Option<String> {
-    let session_start = 5 + 4 + 2 + 32;
     // TLS && ClientHello && packet length matches
-    if !(buf.len() > session_start
+    if !(buf.len() > 5 + 4 + 2 + 32
         && buf[0] == 0x16
         && buf[5] == 0x01
         && ((((buf[6] as usize) << 16) | ((buf[7] as usize) << 8) | buf[8] as usize) + 9)
             == buf.len())
     {
+        return None;
+    }
+    parse_client_hello_sni(&buf[5..])
+}
+
+/// SNI of a ClientHello handshake message, without the TLS record header (as QUIC carries
+/// it). A truncated message yields the SNI only if the extension lies entirely within it.
+pub(crate) fn parse_client_hello_sni(buf: &[u8]) -> Option<String> {
+    let session_start = 4 + 2 + 32;
+    if !(buf.len() > session_start && buf[0] == 0x01) {
         return None;
     }
     let cipher_start = skip_part(buf, session_start, 1)?;

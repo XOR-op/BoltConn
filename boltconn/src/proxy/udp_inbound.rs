@@ -1,3 +1,4 @@
+use crate::common::{QuicSni, QuicSniffer};
 use crate::dispatch::InboundExtra;
 use crate::network::dns::{Dns, DnsHijackController};
 use crate::network::packet::transport_layer::create_raw_udp_pkt;
@@ -12,13 +13,14 @@ use crate::proxy::{
 use boltapi::IdentificationSource;
 use bytes::Bytes;
 use smoltcp::wire::{Ipv4Packet, Ipv6Packet, UdpPacket};
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
+use tokio::time::{Duration, Instant, timeout_at};
 
 struct UdpSession {
     sender: mpsc::Sender<(Bytes, NetworkAddr)>,
@@ -52,6 +54,13 @@ impl UdpSessionTask {
         let proc_info = process::get_pid(src, NetworkType::Udp).map_or(None, |pid| {
             process::get_process_info(pid, dispatcher.process_info_depth)
         });
+        // Sniffing consumes the flow's first packets; they are forwarded below once it is routed.
+        let mut buffered = VecDeque::new();
+        let sni = if dispatcher.sniff_enabled() {
+            sniff_quic(&mut inbound_rx, &mut buffered).await
+        } else {
+            None
+        };
         let (outbound_tx, outbound_rx) = mpsc::channel(20);
 
         let submit_result = match ret_channel {
@@ -63,6 +72,7 @@ impl UdpSessionTask {
                     .submit_tun_udp_session(
                         src,
                         target,
+                        sni,
                         proc_info.clone(),
                         outbound_rx,
                         recv_tx,
@@ -76,6 +86,7 @@ impl UdpSessionTask {
                         inbound_extra,
                         src,
                         target,
+                        sni,
                         proc_info.clone(),
                         outbound_rx,
                         socks_tx,
@@ -96,7 +107,10 @@ impl UdpSessionTask {
         // cache of whether we should allow the connection; submitting the session already
         // routed the first destination.
         let mut remote_permit = HashMap::from([(first_dst, true)]);
-        while let Some((payload, dst_addr)) = inbound_rx.recv().await {
+        while let Some((payload, dst_addr)) = match buffered.pop_front() {
+            packet @ Some(_) => packet,
+            None => inbound_rx.recv().await,
+        } {
             let permit = match remote_permit.get(&dst_addr) {
                 Some(permit) => *permit,
                 None => {
@@ -112,6 +126,36 @@ impl UdpSessionTask {
                 break;
             }
         }
+    }
+}
+
+/// A client sends its first flight back-to-back, so waiting longer for the rest of a
+/// ClientHello only helps if a packet was lost.
+const QUIC_SNIFF_WAIT: Duration = Duration::from_millis(20);
+/// A post-quantum ClientHello spans two Initial packets; a classic one fits in the first.
+const QUIC_SNIFF_PACKETS: usize = 3;
+
+/// Read the SNI if the flow starts with a QUIC Initial, keeping every packet it reads in
+/// `buffered`.
+async fn sniff_quic(
+    inbound_rx: &mut mpsc::Receiver<(Bytes, NetworkAddr)>,
+    buffered: &mut VecDeque<(Bytes, NetworkAddr)>,
+) -> Option<String> {
+    let first = inbound_rx.recv().await?;
+    let sniffer = QuicSniffer::new(&first.0);
+    buffered.push_back(first);
+    let mut sniffer = sniffer?;
+    let deadline = Instant::now() + QUIC_SNIFF_WAIT;
+    loop {
+        match sniffer.sni() {
+            QuicSni::Found(sni) => return Some(sni),
+            QuicSni::Absent => return None,
+            QuicSni::Incomplete if buffered.len() >= QUIC_SNIFF_PACKETS => return None,
+            QuicSni::Incomplete => {}
+        }
+        let packet = timeout_at(deadline, inbound_rx.recv()).await.ok()??;
+        sniffer.feed(&packet.0);
+        buffered.push_back(packet);
     }
 }
 

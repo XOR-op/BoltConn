@@ -659,14 +659,7 @@ pub fn check_tcp_protocol(packet: &[u8]) -> SessionProtocol {
 
 /// The packet as argument should be the first packet of the connection
 pub fn check_udp_protocol(packet: &[u8]) -> SessionProtocol {
-    if packet.len() >= 16
-        && (packet[0] & 0xf0 == 0xc0
-            && packet[1] == 0
-            && packet[2] == 0
-            && packet[3] == 0
-            && (packet[4] == 1 || packet[4] == 2))
-    {
-        // conservative idetification
+    if crate::common::initial_version(packet).is_some() {
         SessionProtocol::Quic
     } else {
         SessionProtocol::Udp

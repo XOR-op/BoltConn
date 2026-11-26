@@ -229,6 +229,10 @@ impl Dispatcher {
             .store(flag, std::sync::atomic::Ordering::Relaxed);
     }
 
+    pub fn sniff_enabled(&self) -> bool {
+        self.sniff_flag.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub(super) fn get_iface_name(&self) -> String {
         self.iface_name.clone()
     }
@@ -520,7 +524,7 @@ impl Dispatcher {
         );
 
         let mut parsed_proto = None;
-        if self.sniff_flag.load(std::sync::atomic::Ordering::Relaxed) {
+        if self.sniff_enabled() {
             info.set_state(ConnState::Inspecting);
             match inbound_adapter.try_sni_or_host().await {
                 Ok(Some((proto, domain_name))) => {
@@ -830,13 +834,14 @@ impl Dispatcher {
         inbound: InboundInfo,
         src_addr: SocketAddr,
         target: ConnTarget,
+        sni: Option<String>,
         proc_info: Option<ProcessInfo>,
         send_rx: mpsc::Receiver<(Bytes, NetworkAddr)>,
         recv_tx: UdpReturnChannel,
         indicator: Arc<AtomicBool>,
     ) -> Result<(), DispatchError> {
         let dst_addr = target.effective;
-        let conn_info = ConnInfo {
+        let mut conn_info = ConnInfo {
             src: src_addr,
             dst: dst_addr.clone(),
             local_ip: get_iface_address(self.iface_name.as_str()).ok(),
@@ -854,6 +859,16 @@ impl Dispatcher {
         );
         if let Some(source) = target.identification {
             info.set_identified_target(dst_addr.clone(), source);
+        }
+        // As with TCP sniffing, the SNI only steers routing; packets still go where the
+        // client sent them.
+        if let Some(name) = sni {
+            let identified = NetworkAddr::Domain {
+                name,
+                port: dst_addr.port(),
+            };
+            conn_info.dst = identified.clone();
+            info.set_identified_target(identified, IdentificationSource::TlsSni);
         }
         let (outbounding, proxy_type, proxy_name) =
             match self.route_udp(src_addr, dst_addr, conn_info, &info).await {
@@ -950,10 +965,12 @@ impl Dispatcher {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn submit_tun_udp_session(
         &self,
         src_addr: SocketAddr,
         target: ConnTarget,
+        sni: Option<String>,
         proc_info: Option<ProcessInfo>,
         send_rx: mpsc::Receiver<(Bytes, NetworkAddr)>,
         recv_tx: mpsc::Sender<(Bytes, SocketAddr)>,
@@ -963,6 +980,7 @@ impl Dispatcher {
             InboundInfo::Tun,
             src_addr,
             target,
+            sni,
             proc_info,
             send_rx,
             UdpReturnChannel::Tun(recv_tx),
@@ -977,6 +995,7 @@ impl Dispatcher {
         inbound_extra: InboundExtra,
         src_addr: SocketAddr,
         target: ConnTarget,
+        sni: Option<String>,
         process_info: Option<ProcessInfo>,
         send_rx: mpsc::Receiver<(Bytes, NetworkAddr)>,
         recv_tx: Arc<UdpSocket>,
@@ -986,6 +1005,7 @@ impl Dispatcher {
             InboundInfo::Socks5(inbound_extra),
             src_addr,
             target,
+            sni,
             process_info,
             send_rx,
             UdpReturnChannel::Socks(recv_tx),

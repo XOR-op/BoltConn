@@ -234,7 +234,7 @@ Advanced routing and traffic inspection options.
 
 ```yaml
 dispatching:
-  sni-sniff: false           # Enable SNI sniffing (default: false)
+  sni-sniff: false           # Enable SNI sniffing for TLS and QUIC (default: false)
   geoip-db: /path/to/GeoLite2-Country.mmdb  # Optional GeoIP database
   process-info-depth: unlimited      # Parent process levels to collect (default: unlimited)
   # process-info-depth: 1  # Only immediate parent
