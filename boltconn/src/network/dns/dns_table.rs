@@ -104,13 +104,13 @@ impl DnsTable {
         let now = Instant::now();
         inner
             .dn_table
-            .retain(|_, v| now - *v.last_time.lock().unwrap() > threshold);
+            .retain(|_, v| now - *v.last_time.lock().unwrap() < threshold);
         inner.ip_table.retain(|_, v| {
-            let cond = now - *v.last_time.lock().unwrap() > threshold;
-            if !cond {
+            let fresh = now - *v.last_time.lock().unwrap() < threshold;
+            if !fresh {
                 inner.available_ips.push(v.ip);
             }
-            cond
+            fresh
         })
     }
 
