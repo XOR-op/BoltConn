@@ -5,7 +5,7 @@ use crate::common::{MAX_PKT_SIZE, mut_buf};
 use crate::config::DnsPreference;
 use crate::network::dns::GenericDns;
 use crate::proxy::{ConnAbortHandle, ConnHandle, NetworkAddr};
-use crate::transport::InterfaceAddress;
+use crate::transport::{InterfaceAddress, UdpDomainPins};
 use boltapi::{ConnResultCode, ConnStage, ConnTermination};
 use bytes::{BufMut, Bytes, BytesMut};
 use dashmap::DashMap;
@@ -270,6 +270,7 @@ struct UdpConnTask {
     abort_handle: ConnAbortHandle,
     last_active: Instant,
     socket_version: IPVersion,
+    pins: Arc<UdpDomainPins>,
 }
 
 impl UdpConnTask {
@@ -287,6 +288,8 @@ impl UdpConnTask {
             rx: mut back_rx,
         } = connector;
         let (tx, rx) = flume::bounded(4096);
+        let pins = Arc::new(UdpDomainPins::default());
+        let send_pins = pins.clone();
         tokio::spawn(async move {
             while let Some((buf, dst)) = back_rx.recv().await {
                 if let Some(dst) = match dst {
@@ -304,25 +307,32 @@ impl UdpConnTask {
                             None
                         }
                     }
-                    NetworkAddr::Domain {
-                        name: domain_name,
-                        port,
-                    } => match dns
-                        .genuine_lookup_with_for(
-                            domain_name.as_str(),
-                            match socket_version {
-                                IPVersion::V4 => DnsPreference::Ipv4Only,
-                                IPVersion::V6 => DnsPreference::Ipv6Only,
+                    NetworkAddr::Domain { name, port } => {
+                        let domain = (name, port);
+                        match send_pins.get(&domain) {
+                            Some(addr) => Some(addr),
+                            None => match dns
+                                .genuine_lookup_with_for(
+                                    domain.0.as_str(),
+                                    match socket_version {
+                                        IPVersion::V4 => DnsPreference::Ipv4Only,
+                                        IPVersion::V6 => DnsPreference::Ipv6Only,
+                                    },
+                                    boltapi::DnsLookupPurpose::Destination,
+                                    conn.as_ref(),
+                                )
+                                .await
+                            {
+                                Ok(Some(ip)) => {
+                                    let addr = SocketAddr::new(ip, port);
+                                    send_pins.pin(domain, addr);
+                                    Some(addr)
+                                }
+                                Ok(None) => None,
+                                Err(_) => return,
                             },
-                            boltapi::DnsLookupPurpose::Destination,
-                            conn.as_ref(),
-                        )
-                        .await
-                    {
-                        Ok(Some(ip)) => Some(SocketAddr::new(ip, port)),
-                        Ok(None) => None,
-                        Err(_) => return,
-                    },
+                        }
+                    }
                 } {
                     if tx.send_async((buf, dst)).await.is_err() {
                         return;
@@ -338,6 +348,7 @@ impl UdpConnTask {
             abort_handle,
             last_active: Instant::now(),
             socket_version,
+            pins,
         }
     }
 
@@ -385,8 +396,9 @@ impl UdpConnTask {
             if let Ok((size, ep)) = socket.recv_slice(unsafe { mut_buf(&mut buf) }) {
                 unsafe { buf.advance_mut(size) };
                 self.last_active = Instant::now();
-                let src_addr =
-                    NetworkAddr::from(SocketAddr::new(ep.endpoint.addr.into(), ep.endpoint.port));
+                let src_addr = self
+                    .pins
+                    .reply_source(SocketAddr::new(ep.endpoint.addr.into(), ep.endpoint.port));
                 // must not fail because there is only 1 sender
                 assert!(self.back_tx.capacity() > 0); // otherwise DashMap would deadlock
                 let _ = self.back_tx.send((buf.freeze(), src_addr)).await;

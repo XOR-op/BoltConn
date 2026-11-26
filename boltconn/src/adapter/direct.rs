@@ -6,7 +6,7 @@ use crate::network::dns::Dns;
 use crate::network::egress::Egress;
 use crate::proxy::error::{DnsError, TransportError};
 use crate::proxy::{ConnAbortHandle, ConnHandle, NetworkAddr};
-use crate::transport::UdpSocketAdapter;
+use crate::transport::{UdpDomainPins, UdpSocketAdapter};
 use async_trait::async_trait;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -90,7 +90,12 @@ impl DirectOutbound {
         established_udp(
             self.id(),
             inbound,
-            DirectUdpAdapter(outbound, self.dns.clone(), conn.clone()),
+            DirectUdpAdapter(
+                outbound,
+                self.dns.clone(),
+                conn.clone(),
+                UdpDomainPins::default(),
+            ),
             None,
             abort_handle,
             conn,
@@ -155,31 +160,35 @@ impl Outbound for DirectOutbound {
     }
 }
 
-#[derive(Clone)]
-struct DirectUdpAdapter(Arc<UdpSocket>, Arc<Dns>, Option<ConnHandle>);
+struct DirectUdpAdapter(Arc<UdpSocket>, Arc<Dns>, Option<ConnHandle>, UdpDomainPins);
 
 #[async_trait]
 impl UdpSocketAdapter for DirectUdpAdapter {
     async fn send_to(&self, data: &[u8], addr: NetworkAddr) -> Result<(), TransportError> {
         let addr = match addr {
             NetworkAddr::Socket { address: s } => s,
-            NetworkAddr::Domain {
-                name: domain_name,
-                port,
-            } => {
-                let Ok(Some(ip)) = self
-                    .1
-                    .genuine_lookup_for(
-                        domain_name.as_str(),
-                        boltapi::DnsLookupPurpose::Destination,
-                        self.2.as_ref(),
-                    )
-                    .await
-                else {
-                    // drop
-                    return Ok(());
-                };
-                SocketAddr::new(ip, port)
+            NetworkAddr::Domain { name, port } => {
+                let domain = (name, port);
+                match self.3.get(&domain) {
+                    Some(addr) => addr,
+                    None => {
+                        let Ok(Some(ip)) = self
+                            .1
+                            .genuine_lookup_for(
+                                domain.0.as_str(),
+                                boltapi::DnsLookupPurpose::Destination,
+                                self.2.as_ref(),
+                            )
+                            .await
+                        else {
+                            // drop
+                            return Ok(());
+                        };
+                        let addr = SocketAddr::new(ip, port);
+                        self.3.pin(domain, addr);
+                        addr
+                    }
+                }
             }
         };
         self.0.send_to(data, addr).await?;
@@ -188,6 +197,6 @@ impl UdpSocketAdapter for DirectUdpAdapter {
 
     async fn recv_from(&self, data: &mut [u8]) -> Result<(usize, NetworkAddr), TransportError> {
         let (len, addr) = self.0.recv_from(data).await?;
-        Ok((len, NetworkAddr::Socket { address: addr }))
+        Ok((len, self.3.reply_source(addr)))
     }
 }
