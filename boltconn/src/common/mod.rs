@@ -73,13 +73,20 @@ pub(crate) unsafe fn mut_buf(buf: &mut BytesMut) -> &mut [u8] {
 }
 
 pub fn create_tls_connector(_hello_override: Option<bool>) -> TlsConnector {
+    TlsConnector::from(Arc::new(create_tls_client_config(vec![
+        b"h2".to_vec(),
+        b"http/1.1".to_vec(),
+    ])))
+}
+
+pub fn create_tls_client_config(alpn_protocols: Vec<Vec<u8>>) -> ClientConfig {
     let mut root_cert_store = RootCertStore::empty();
     root_cert_store.roots = webpki_roots::TLS_SERVER_ROOTS.to_vec();
     let mut client_cfg = ClientConfig::builder()
         .with_root_certificates(root_cert_store)
         .with_no_client_auth();
-    client_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    TlsConnector::from(Arc::new(client_cfg))
+    client_cfg.alpn_protocols = alpn_protocols;
+    client_cfg
 }
 
 pub trait UnwrapInfallible {

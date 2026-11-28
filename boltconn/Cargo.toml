@@ -90,10 +90,16 @@ zerotrie = { version = "0.2", features = ["alloc"] }
 aho-corasick = "1.0.2"
 brotli = "3.4.0"
 flate2 = "1.0.28"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
 http-body = "1.0.0"
 http-body-util = "0.1.1"
 hyper = { version = "1.2.0", features = ["server", "client", "http1", "http2"] }
 hyper-util = { version = "0.1.11", features = ["http1", "http2"] }
+quinn = { version = "0.11.12", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-aws-lc-rs",
+] }
 rcgen = { version = "0.12.1", features = ["pem", "x509-parser"] }
 rquickjs = { version = "0.10.0", features = [
     "futures",

@@ -10,7 +10,9 @@ use crate::common::duplex_chan::DuplexChan;
 use crate::dispatch::{
     ConnInfo, DispatchMatch, Dispatching, GeneralProxy, InboundExtra, InboundInfo, ProxyImpl,
 };
-use crate::intercept::{HttpIntercept, HttpsIntercept, InterceptionManager, ModifierClosure};
+use crate::intercept::{
+    H3Intercept, HttpIntercept, HttpsIntercept, InterceptionManager, ModifierClosure,
+};
 use crate::network::dns::Dns;
 use crate::platform::process::{NetworkType, ProcessInfo, ProcessInfoDepth};
 use crate::platform::{get_iface_address, process};
@@ -29,7 +31,7 @@ use std::time::Duration;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 
-use super::error::TransportError;
+use super::error::{InterceptError, TransportError};
 
 pub(crate) enum DispatchError {
     Reject,
@@ -739,7 +741,7 @@ impl Dispatcher {
         &self,
         src_addr: SocketAddr,
         dst_addr: NetworkAddr,
-        mut conn_info: ConnInfo,
+        conn_info: &mut ConnInfo,
         info: &ConnHandle,
     ) -> Result<(Box<dyn Outbound>, OutboundType, String), DispatchError> {
         info.set_state(ConnState::Routing);
@@ -749,7 +751,7 @@ impl Dispatcher {
             proxy: proxy_config,
             iface,
             route,
-        } = routing.matches(&mut conn_info, true, Some(info)).await;
+        } = routing.matches(conn_info, true, Some(info)).await;
         let selected_group = route.selected.group.clone();
         info.set_route(route);
         if let Some(address) = conn_info.resolved_dst {
@@ -870,33 +872,51 @@ impl Dispatcher {
             conn_info.dst = identified.clone();
             info.set_identified_target(identified, IdentificationSource::TlsSni);
         }
-        let (outbounding, proxy_type, proxy_name) =
-            match self.route_udp(src_addr, dst_addr, conn_info, &info).await {
-                Ok(r) => r,
-                Err(DispatchError::BlackHole) => {
-                    info.finish(ConnResultCode::Blackholed, Some(ConnStage::Routing), None);
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_secs(30)).await;
-                        drop(send_rx);
-                        drop(recv_tx);
-                    });
-                    return Err(DispatchError::BlackHole);
-                }
-                Err(DispatchError::Reject) => {
-                    info.finish(
-                        ConnResultCode::RouteRejected,
-                        Some(ConnStage::Routing),
-                        None,
-                    );
-                    return Err(DispatchError::Reject);
-                }
-                Err(error) => {
-                    finish_dispatch_error(&info, &error);
-                    return Err(error);
-                }
-            };
+        let (outbounding, proxy_type, proxy_name) = match self
+            .route_udp(src_addr, dst_addr.clone(), &mut conn_info, &info)
+            .await
+        {
+            Ok(r) => r,
+            Err(DispatchError::BlackHole) => {
+                info.finish(ConnResultCode::Blackholed, Some(ConnStage::Routing), None);
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    drop(send_rx);
+                    drop(recv_tx);
+                });
+                return Err(DispatchError::BlackHole);
+            }
+            Err(DispatchError::Reject) => {
+                info.finish(
+                    ConnResultCode::RouteRejected,
+                    Some(ConnStage::Routing),
+                    None,
+                );
+                return Err(DispatchError::Reject);
+            }
+            Err(error) => {
+                finish_dispatch_error(&info, &error);
+                return Err(error);
+            }
+        };
         info.set_outbound(proxy_name, proxy_type);
         info.set_state(ConnState::Connecting);
+
+        let h3_intercept = match self
+            .h3_intercept(&conn_info, src_addr, &dst_addr, &info)
+            .await
+        {
+            Ok(h3_intercept) => h3_intercept,
+            Err(err) => {
+                tracing::warn!("[Dispatcher] sign certificate failed: {}", err);
+                info.finish(
+                    ConnResultCode::HandshakeError,
+                    Some(ConnStage::Handshaking),
+                    Some(bounded_detail(&err.to_string())),
+                );
+                return Err(DispatchError::BadMitmCert);
+            }
+        };
 
         let mut handles = Vec::new();
 
@@ -931,6 +951,18 @@ impl Dispatcher {
                 }
             })
         }));
+        // The interceptor sits between the client's flow and the outbound.
+        let adapter_next = match h3_intercept {
+            Some(h3_intercept) => {
+                let (upstream_now, upstream_next) = AddrConnector::new_pair(10);
+                handles.push((
+                    "h3-intercept".to_string(),
+                    tokio::spawn(h3_intercept.run(adapter_next, upstream_now)),
+                ));
+                upstream_next
+            }
+            None => adapter_next,
+        };
         let abort_handle2 = abort_handle.clone();
         let outbound_info = info.clone();
         handles.push((
@@ -963,6 +995,35 @@ impl Dispatcher {
         ));
         abort_handle.fulfill(handles);
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// HTTP/3 interception for QUIC to an intercepted host, as HTTPS interception is for TCP.
+    async fn h3_intercept(
+        &self,
+        conn_info: &ConnInfo,
+        src_addr: SocketAddr,
+        dst_addr: &NetworkAddr,
+        info: &ConnHandle,
+    ) -> Result<Option<H3Intercept>, InterceptError> {
+        let NetworkAddr::Domain { name, port: 443 } = &conn_info.dst else {
+            return Ok(None);
+        };
+        let result = self.intercept_mgr.load().matches(conn_info.clone()).await;
+        if !result.should_intercept() {
+            return Ok(None);
+        }
+        tracing::debug!("HTTP/3 intercept for {}", name);
+        let modifier = (self.modifier.load())(result, conn_info.process_info.clone());
+        H3Intercept::new(
+            &self.ca_certificate,
+            name.clone(),
+            src_addr,
+            dst_addr.clone(),
+            modifier,
+            info.clone(),
+        )
+        .map(Some)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -80,6 +80,20 @@ pub enum InterceptError {
     SendRequest(hyper::Error),
     #[error("Certificate error: {0}")]
     Certificate(#[from] CertificateError),
+    #[error("TLS config error: {0}")]
+    TlsConfig(#[from] tokio_rustls::rustls::Error),
+    #[error("QUIC TLS config error: {0}")]
+    QuicTlsConfig(#[from] quinn::crypto::rustls::NoInitialCipherSuite),
+    #[error("QUIC endpoint error: {0}")]
+    QuicEndpoint(std::io::Error),
+    #[error("QUIC connect error: {0}")]
+    QuicConnect(#[from] quinn::ConnectError),
+    #[error("QUIC connection error: {0}")]
+    QuicConnection(#[from] quinn::ConnectionError),
+    #[error("HTTP/3 connection error: {0}")]
+    H3Connection(#[from] h3::error::ConnectionError),
+    #[error("HTTP/3 stream error: {0}")]
+    H3Stream(#[from] h3::error::StreamError),
 }
 
 #[derive(Error, Debug)]

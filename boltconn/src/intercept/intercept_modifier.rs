@@ -166,7 +166,7 @@ fn get_full_uri(
                 },
             }
         }
-        Version::HTTP_2 => Some(uri.to_string()),
+        Version::HTTP_2 | Version::HTTP_3 => Some(uri.to_string()),
         _ => None,
     }
 }
@@ -373,7 +373,6 @@ fn generate_404(req_parts: &http::request::Parts) -> Response<HyperBody> {
     resp_builder
         .status(404)
         .version(req_parts.version)
-        .header(header::CONNECTION, "close")
         .header(header::CONTENT_LENGTH, 0)
         .body(HyperBody::new(
             http_body_util::Empty::new().map_err(|e| match e {}),
@@ -397,7 +396,6 @@ fn generate_redirect(
     resp_builder
         .status(status)
         .version(req_parts.version)
-        .header(header::CONNECTION, "close")
         .header(header::CONTENT_LENGTH, 0)
         .header(header::LOCATION, target_url)
         .body(HyperBody::new(

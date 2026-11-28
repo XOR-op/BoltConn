@@ -1,3 +1,4 @@
+mod h3_intercept;
 mod header_engine;
 mod http_intercept;
 mod https_intercept;
@@ -9,6 +10,7 @@ mod url_engine;
 
 use crate::proxy::error::CertificateError;
 use chrono::Datelike;
+pub use h3_intercept::H3Intercept;
 pub use header_engine::*;
 pub use http_intercept::HttpIntercept;
 pub use https_intercept::HttpsIntercept;
