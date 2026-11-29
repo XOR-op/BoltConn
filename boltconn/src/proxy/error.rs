@@ -70,8 +70,6 @@ pub enum InterceptError {
     NoCorrespondingId(u64),
     #[error("Wait response: {0}")]
     WaitResponse(hyper::Error),
-    #[error("Invalid data")]
-    InvalidData,
     #[error("Tls connect error: {0}")]
     TlsConnect(std::io::Error),
     #[error("Handshake error: {0}")]

@@ -270,7 +270,8 @@ async fn handle_request(
 ) -> Result<(), InterceptError> {
     let (req, stream) = resolver.resolve_request().await?;
     let (mut client_send, client_recv) = stream.split();
-    let (body, body_failed) = recv_body(client_recv);
+    // Not needing the rest of a request is no error (RFC 9114, section 4.1).
+    let (body, body_failed) = recv_body(client_recv, Code::H3_NO_ERROR);
     let (resp, resp_failed) = match forward(
         req.map(|()| body),
         body_failed,
@@ -322,14 +323,15 @@ async fn forward(
             break resp;
         }
     };
-    let (body, failed) = recv_body(upstream_recv);
+    let (body, failed) = recv_body(upstream_recv, Code::H3_REQUEST_CANCELLED);
     let resp = modifier.modify_response(resp.map(|()| body), ctx).await?;
     Ok((resp, failed))
 }
 
 /// Stream a received body. The flag is set if the stream failed before its end, which the
-/// body cannot report itself.
-fn recv_body(mut stream: impl H3Recv) -> (HyperBody, Arc<AtomicBool>) {
+/// body cannot report itself. If the body is dropped before its end, the stream is stopped
+/// with `unwanted`.
+fn recv_body(mut stream: impl H3Recv, unwanted: Code) -> (HyperBody, Arc<AtomicBool>) {
     let failed = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel(8);
     let failed_tx = failed.clone();
@@ -337,6 +339,9 @@ fn recv_body(mut stream: impl H3Recv) -> (HyperBody, Arc<AtomicBool>) {
         let result = async {
             while let Some(data) = stream.recv_data().await? {
                 if tx.send(Frame::data(data)).await.is_err() {
+                    // Noticed only here, as h3-quinn panics when a stream with a read in
+                    // progress is stopped. Dropping it instead would stop it with code 0.
+                    stream.stop_sending(unwanted);
                     return Ok(());
                 }
             }
@@ -403,6 +408,7 @@ trait H3Recv: Send + 'static {
     fn recv_trailers(
         &mut self,
     ) -> impl Future<Output = Result<Option<HeaderMap>, StreamError>> + Send;
+    fn stop_sending(&mut self, code: Code);
 }
 
 /// The sending half of a request stream, on either side.
@@ -427,6 +433,10 @@ macro_rules! impl_h3_halves {
 
             async fn recv_trailers(&mut self) -> Result<Option<HeaderMap>, StreamError> {
                 h3::$side::RequestStream::recv_trailers(self).await
+            }
+
+            fn stop_sending(&mut self, code: Code) {
+                h3::$side::RequestStream::stop_sending(self, code)
             }
         }
 

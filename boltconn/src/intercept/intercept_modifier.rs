@@ -5,9 +5,9 @@ use crate::platform::process::ProcessInfo;
 use crate::proxy::error::InterceptError;
 use crate::proxy::{CapturedBody, DumpedRequest, DumpedResponse, HttpCapturer, NetworkAddr};
 use async_trait::async_trait;
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{BufMut, Bytes, BytesMut};
 use dashmap::DashMap;
-use http::{Request, Response, Version, header};
+use http::{HeaderMap, Request, Response, Version, header};
 use http_body_util::BodyExt;
 use hyper::body::Body;
 use std::pin::Pin;
@@ -17,7 +17,8 @@ use std::task::{Context, Poll};
 use std::time::SystemTime;
 
 enum ReadData {
-    Full(Bytes),
+    /// The whole body, and its trailers if any.
+    Full(Bytes, Option<HeaderMap>),
     Partial(Bytes, HyperBody),
     NotRead(HyperBody),
 }
@@ -25,8 +26,14 @@ enum ReadData {
 impl ReadData {
     fn into_body(self) -> HyperBody {
         match self {
-            ReadData::Full(bytes) => {
-                HyperBody::new(http_body_util::Full::new(bytes).map_err(|e| match e {}))
+            ReadData::Full(bytes, trailers) => {
+                let body = http_body_util::Full::new(bytes).map_err(|e| match e {});
+                match trailers {
+                    Some(trailers) => {
+                        HyperBody::new(body.with_trailers(std::future::ready(Some(Ok(trailers)))))
+                    }
+                    None => HyperBody::new(body),
+                }
             }
             ReadData::Partial(bytes, stream) => {
                 HyperBody::new(http_body_util::StreamBody::new(PartialReadStream {
@@ -40,7 +47,7 @@ impl ReadData {
 
     fn to_captured_body(&self, limit: usize) -> CapturedBody {
         match self {
-            ReadData::Full(b) => CapturedBody::FullCapture(b.clone()),
+            ReadData::Full(b, _) => CapturedBody::FullCapture(b.clone()),
             ReadData::Partial(_, _) => {
                 CapturedBody::ExceedLimit(format!("Too large data: exceeded limit {} bytes", limit))
             }
@@ -89,63 +96,25 @@ impl InterceptModifier {
         }
     }
 
-    // From hyper::body::to_bytes, with some modifications
+    /// The whole body if it fits in `size_limit`, otherwise what was read so far and the rest.
     async fn read_at_most(
         mut body: HyperBody,
         size_limit: usize,
     ) -> Result<ReadData, InterceptError> {
-        // If there's only 1 chunk, we can just return Buf::to_bytes()
-        let mut first = if let Some(buf) = body.frame().await {
-            buf.map_err(InterceptError::WaitResponse)?
-                .into_data()
-                .map_err(|_| InterceptError::InvalidData)?
-        } else {
-            return Ok(ReadData::Full(Bytes::new()));
-        };
-
-        // check size
-        if first.len() > size_limit {
-            return Ok(ReadData::Partial(
-                first.copy_to_bytes(first.remaining()),
-                body,
-            ));
-        }
-
-        let second = if let Some(buf) = body.frame().await {
-            buf.map_err(InterceptError::WaitResponse)?
-                .into_data()
-                .map_err(|_| InterceptError::InvalidData)?
-        } else {
-            return Ok(ReadData::Full(first.copy_to_bytes(first.remaining())));
-        };
-
-        // Don't pre-emptively reserve *too* much.
-        let rest = (body.size_hint().lower() as usize).min(1024 * 16);
-        let cap = first
-            .remaining()
-            .saturating_add(second.remaining())
-            .saturating_add(rest);
-        // With more than 1 buf, we gotta flatten into a Vec first.
-        let mut vec = BytesMut::with_capacity(cap);
-        vec.put(first);
-        vec.put(second);
-
-        loop {
-            if vec.len() > size_limit {
-                return Ok(ReadData::Partial(vec.freeze(), body));
-            }
-            if let Some(buf) = body.frame().await {
-                vec.put(
-                    buf.map_err(InterceptError::WaitResponse)?
-                        .into_data()
-                        .map_err(|_| InterceptError::InvalidData)?,
-                );
-            } else {
-                break;
+        let mut data = BytesMut::new();
+        let mut trailers = None;
+        while let Some(frame) = body.frame().await {
+            match frame.map_err(InterceptError::WaitResponse)?.into_data() {
+                Ok(chunk) => {
+                    data.put(chunk);
+                    if data.len() > size_limit {
+                        return Ok(ReadData::Partial(data.freeze(), body));
+                    }
+                }
+                Err(frame) => trailers = frame.into_trailers().ok(),
             }
         }
-
-        Ok(ReadData::Full(vec.freeze()))
+        Ok(ReadData::Full(data.freeze(), trailers))
     }
 }
 
@@ -274,11 +243,12 @@ impl Modifier for InterceptModifier {
                             engine.try_rewrite_request(url.as_str(), &mut parts.headers);
                         }
                         PayloadEntry::Script(engine) => {
-                            if let ReadData::Full(bytes) = whole_data {
+                            if let ReadData::Full(bytes, trailers) = whole_data {
                                 whole_data = ReadData::Full(
                                     engine
                                         .try_rewrite_req(&url, &mut parts, Some(bytes.clone()))
                                         .unwrap_or(bytes),
+                                    trailers,
                                 );
                             } else {
                                 engine.try_rewrite_req(&url, &mut parts, None);
@@ -331,7 +301,7 @@ impl Modifier for InterceptModifier {
                 }
                 PayloadEntry::Script(engine) => {
                     if let Some(url) = &url {
-                        if let ReadData::Full(bytes) = whole_data {
+                        if let ReadData::Full(bytes, trailers) = whole_data {
                             whole_data = ReadData::Full(
                                 engine
                                     .try_rewrite_resp(
@@ -341,6 +311,7 @@ impl Modifier for InterceptModifier {
                                         Some(bytes.clone()),
                                     )
                                     .unwrap_or(bytes),
+                                trailers,
                             );
                         } else {
                             engine.try_rewrite_resp(url, &req.method, &mut parts, None);
