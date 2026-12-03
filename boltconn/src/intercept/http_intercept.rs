@@ -1,6 +1,5 @@
 use crate::adapter::{Connector, Outbound};
 use crate::common::duplex_chan::DuplexChan;
-use crate::common::utils::IdGenerator;
 use crate::intercept::modifier::Modifier;
 use crate::intercept::{HyperBody, ModifierContext};
 use crate::proxy::error::InterceptError;
@@ -38,9 +37,9 @@ impl HttpIntercept {
         creator: Arc<dyn Outbound>,
         modifier: Arc<dyn Modifier>,
         req: Request<HyperBody>,
-        ctx: ModifierContext,
+        mut ctx: ModifierContext,
     ) -> Result<Response<HyperBody>, InterceptError> {
-        let (req, fake_resp) = modifier.modify_request(req, &ctx).await?;
+        let (req, fake_resp) = modifier.modify_request(req, &mut ctx).await?;
         if let Some(resp) = fake_resp {
             return Ok(resp);
         }
@@ -61,23 +60,22 @@ impl HttpIntercept {
             .map_err(InterceptError::SendRequest)?
             .into_parts();
         let resp = modifier
-            .modify_response(Response::from_parts(parts, HyperBody::new(resp_body)), &ctx)
+            .modify_response(
+                Response::from_parts(parts, HyperBody::new(resp_body)),
+                &mut ctx,
+            )
             .await?;
         Ok(resp)
     }
 
     pub async fn run(self) -> io::Result<()> {
-        let id_gen = IdGenerator::default();
         let service = service_fn(|req| {
             let (parts, body) = req.into_parts();
             Self::proxy(
                 self.creator.clone(),
                 self.modifier.clone(),
                 Request::from_parts(parts, HyperBody::new(body)),
-                ModifierContext {
-                    tag: id_gen.get(),
-                    conn_info: self.conn_info.clone(),
-                },
+                ModifierContext::new(self.conn_info.clone()),
             )
         });
         if let Err(http_err) = hyper::server::conn::http1::Builder::new()

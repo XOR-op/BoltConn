@@ -4,7 +4,6 @@
 
 use crate::adapter::AddrConnector;
 use crate::common::create_tls_client_config;
-use crate::common::utils::IdGenerator;
 use crate::intercept::modifier::Modifier;
 use crate::intercept::{HyperBody, ModifierContext, sign_site_cert};
 use crate::proxy::error::InterceptError;
@@ -156,16 +155,12 @@ impl H3Intercept {
                     return Ok(());
                 }
             };
-        let id_gen = IdGenerator::default();
         // Dropping the set aborts requests in flight if the session is torn down.
         let mut requests = JoinSet::new();
         loop {
             match h3_conn.accept().await {
                 Ok(Some(resolver)) => {
-                    let ctx = ModifierContext {
-                        tag: id_gen.get(),
-                        conn_info: self.conn_info.clone(),
-                    };
+                    let ctx = ModifierContext::new(self.conn_info.clone());
                     let upstream = upstream.clone();
                     let modifier = self.modifier.clone();
                     requests.spawn(async move {
@@ -266,7 +261,7 @@ async fn handle_request(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
     upstream: Arc<Upstream>,
     modifier: Arc<dyn Modifier>,
-    ctx: ModifierContext,
+    mut ctx: ModifierContext,
 ) -> Result<(), InterceptError> {
     let (req, stream) = resolver.resolve_request().await?;
     let (mut client_send, client_recv) = stream.split();
@@ -277,7 +272,7 @@ async fn handle_request(
         body_failed,
         &upstream,
         modifier.as_ref(),
-        &ctx,
+        &mut ctx,
     )
     .await
     {
@@ -300,7 +295,7 @@ async fn forward(
     body_failed: Arc<AtomicBool>,
     upstream: &Upstream,
     modifier: &dyn Modifier,
-    ctx: &ModifierContext,
+    ctx: &mut ModifierContext,
 ) -> Result<(Response<HyperBody>, Arc<AtomicBool>), InterceptError> {
     let (req, fake_resp) = modifier.modify_request(req, ctx).await?;
     if let Some(resp) = fake_resp {

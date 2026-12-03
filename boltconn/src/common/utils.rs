@@ -1,14 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-
-#[derive(Default, Debug)]
-pub struct IdGenerator(AtomicU64);
-
-impl IdGenerator {
-    pub fn get(&self) -> u64 {
-        self.0.fetch_add(1, Ordering::Relaxed)
-    }
-}
 
 #[allow(unused)]
 pub struct TputMeasurement {

@@ -66,8 +66,8 @@ pub enum DnsError {
 
 #[derive(Error, Debug)]
 pub enum InterceptError {
-    #[error("No corresponding id: {0}")]
-    NoCorrespondingId(u64),
+    #[error("Response without a recorded request")]
+    MissingRequest,
     #[error("Wait response: {0}")]
     WaitResponse(hyper::Error),
     #[error("Tls connect error: {0}")]

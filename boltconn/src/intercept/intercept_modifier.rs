@@ -6,7 +6,6 @@ use crate::proxy::error::InterceptError;
 use crate::proxy::{CapturedBody, DumpedRequest, DumpedResponse, HttpCapturer, NetworkAddr};
 use async_trait::async_trait;
 use bytes::{BufMut, Bytes, BytesMut};
-use dashmap::DashMap;
 use http::{HeaderMap, Request, Response, Version, header};
 use http_body_util::BodyExt;
 use hyper::body::Body;
@@ -77,7 +76,6 @@ pub struct InterceptModifier {
     client: Option<ProcessInfo>,
     contents: Arc<HttpCapturer>,
     result: InterceptionResult,
-    pending: DashMap<u64, DumpedRequest>,
     size_limit: usize,
 }
 
@@ -91,7 +89,6 @@ impl InterceptModifier {
             client: proc,
             contents,
             result,
-            pending: Default::default(),
             size_limit: 2 * 1024 * 1024,
         }
     }
@@ -145,7 +142,7 @@ impl Modifier for InterceptModifier {
     async fn modify_request(
         &self,
         req: Request<HyperBody>,
-        ctx: &ModifierContext,
+        ctx: &mut ModifierContext,
     ) -> Result<(Request<HyperBody>, Option<Response<HyperBody>>), InterceptError> {
         let (mut parts, body) = req.into_parts();
 
@@ -166,7 +163,7 @@ impl Modifier for InterceptModifier {
             None => {
                 let req_copy =
                     DumpedRequest::from_parts(&parts, whole_data.to_captured_body(self.size_limit));
-                self.pending.insert(ctx.tag, req_copy);
+                ctx.request = Some(req_copy);
                 Ok((Request::from_parts(parts, whole_data.into_body()), None))
             }
             Some(url) => {
@@ -260,7 +257,7 @@ impl Modifier for InterceptModifier {
                 // no fake response, just send plainly
                 let req_copy =
                     DumpedRequest::from_parts(&parts, whole_data.to_captured_body(self.size_limit));
-                self.pending.insert(ctx.tag, req_copy);
+                ctx.request = Some(req_copy);
                 Ok((Request::from_parts(parts, whole_data.into_body()), None))
             }
         }
@@ -269,15 +266,10 @@ impl Modifier for InterceptModifier {
     async fn modify_response(
         &self,
         resp: Response<HyperBody>,
-        ctx: &ModifierContext,
+        ctx: &mut ModifierContext,
     ) -> Result<Response<HyperBody>, InterceptError> {
         let (mut parts, body) = resp.into_parts();
-        // FIXME: self.pending may leak if the connection is interrupted before getting a response
-        let req = self
-            .pending
-            .remove(&ctx.tag)
-            .ok_or_else(|| InterceptError::NoCorrespondingId(ctx.tag))?
-            .1;
+        let req = ctx.request.take().ok_or(InterceptError::MissingRequest)?;
 
         // For large body, we skip the manipulation
         let mut whole_data = if self.result.capture_response || self.result.contains_script {

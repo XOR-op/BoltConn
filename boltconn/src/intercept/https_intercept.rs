@@ -1,7 +1,6 @@
 use crate::adapter::{Connector, Outbound};
 use crate::common::create_tls_connector;
 use crate::common::duplex_chan::DuplexChan;
-use crate::common::utils::IdGenerator;
 use crate::intercept::modifier::Modifier;
 use crate::intercept::{HyperBody, ModifierContext, sign_site_cert};
 use crate::proxy::error::InterceptError;
@@ -59,9 +58,9 @@ impl HttpsIntercept {
         creator: Arc<dyn Outbound>,
         modifier: Arc<dyn Modifier>,
         req: Request<HyperBody>,
-        ctx: ModifierContext,
+        mut ctx: ModifierContext,
     ) -> Result<Response<HyperBody>, InterceptError> {
-        let (req, fake_resp) = modifier.modify_request(req, &ctx).await?;
+        let (req, fake_resp) = modifier.modify_request(req, &mut ctx).await?;
         if let Some(resp) = fake_resp {
             return Ok(resp);
         }
@@ -96,7 +95,10 @@ impl HttpsIntercept {
             .map_err(InterceptError::WaitResponse)?
             .into_parts();
         let resp = modifier
-            .modify_response(Response::from_parts(parts, HyperBody::new(resp_body)), &ctx)
+            .modify_response(
+                Response::from_parts(parts, HyperBody::new(resp_body)),
+                &mut ctx,
+            )
             .await?;
         Ok(resp)
     }
@@ -138,7 +140,6 @@ impl HttpsIntercept {
                 io::Error::new(io::ErrorKind::InvalidData, err)
             })?
             .to_owned();
-        let id_gen = IdGenerator::default();
         let sender = Arc::new(Mutex::new(None));
         let service = service_fn(|req| {
             // since sniffer is the middle part, async tasks should be cancelled properly
@@ -150,10 +151,7 @@ impl HttpsIntercept {
                 self.creator.clone(),
                 self.modifier.clone(),
                 Request::from_parts(parts, HyperBody::new(body)),
-                ModifierContext {
-                    tag: id_gen.get(),
-                    conn_info: self.conn_info.clone(),
-                },
+                ModifierContext::new(self.conn_info.clone()),
             );
             async move {
                 match fut.await {
